@@ -17,6 +17,20 @@ from hdsemg_pipe._log.log_config import logger
 from hdsemg_pipe.ui_elements.theme import Styles
 
 
+def crop_entry(source_file, i0, i1, n_samples, fs):
+    """Record of one applied crop: samples are what the code used, seconds what a reader checks."""
+    fs = float(fs) if fs else None
+    return {
+        "source_file": source_file,
+        "start_sample": i0,
+        "end_sample": i1,
+        "start_s": i0 / fs if fs else None,
+        "end_s": i1 / fs if fs else None,
+        "sampling_frequency": fs,
+        "original_n_samples": n_samples,
+    }
+
+
 class DefineRoiWizardWidget(WizardStepWidget):
     def __init__(self):
         """Wizard step for defining region of interest (ROI)."""
@@ -122,7 +136,9 @@ class DefineRoiWizardWidget(WizardStepWidget):
             # Never let a negative index wrap around to "from the end"
             i0 = max(0, int(np.floor(lower_val)))
             i1 = min(emg.data.shape[0], int(np.ceil(upper_val)))
-            crop_record[original_filename] = {"start_sample": i0, "end_sample": i1}
+            crop_record[original_filename] = crop_entry(
+                original_file_path, i0, i1, emg.data.shape[0], getattr(emg, "sampling_frequency", None)
+            )
             emg.data = emg.data[i0:i1, :]
             emg.time = emg.time[i0:i1]
 

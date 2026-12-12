@@ -45,6 +45,8 @@ FOLDER_NAME_MIGRATIONS = {
     "decomposition_covisi_filtered": FolderNames.DECOMPOSITION_COVISI_FILTERED.value,
     "decomposition_removed_duplicates": FolderNames.DECOMPOSITION_REMOVED_DUPLICATES.value,
     "decomposition_muedit": FolderNames.DECOMPOSITION_MUEDIT.value,
+    # Pre-3d35966 name of the MUEdit output folder
+    "decomposition_multigrid": FolderNames.DECOMPOSITION_MUEDIT.value,
     "decomposition_results": FolderNames.DECOMPOSITION_RESULTS.value,
     "analysis": FolderNames.ANALYSIS.value,
 }
