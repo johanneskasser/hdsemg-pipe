@@ -7,16 +7,18 @@ and monitors progress.
 import os
 import re
 import subprocess
+import time
 from PyQt5.QtCore import QFileSystemWatcher, QTimer, QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QPushButton, QLabel, QVBoxLayout, QHBoxLayout, QFrame, QScrollArea,
-    QWidget, QProgressBar, QDialog, QDialogButtonBox
+    QWidget, QProgressBar, QDialog, QDialogButtonBox, QMessageBox
 )
 
 from hdsemg_pipe._log.log_config import logger
 from hdsemg_pipe.state.global_state import global_state
 from hdsemg_pipe.widgets.WizardStepWidget import WizardStepWidget
 from hdsemg_pipe.widgets.MUEditInstructionDialog import MUEditInstructionDialog
+from hdsemg_pipe.widgets.CurationReviewDialog import CurationReviewDialog
 from hdsemg_pipe.config.config_enums import Settings, MUEditLaunchMethod
 from hdsemg_pipe.config.config_manager import config
 from hdsemg_pipe.ui_elements.theme import Styles, Colors, Spacing, BorderRadius, Fonts
@@ -169,10 +171,11 @@ class ScdEditionWorker(QThread):
     finished = pyqtSignal()
     error = pyqtSignal(str)
 
-    def __init__(self, pkl_files, output_dir, parent=None):
+    def __init__(self, pkl_files, output_dir, reopen=False, parent=None):
         super().__init__(parent)
         self.pkl_files = list(pkl_files)
         self.output_dir = output_dir
+        self.reopen = reopen  # continue editing an existing _edited.pkl
         self._cancelled = False
 
     def cancel(self):
@@ -187,19 +190,22 @@ class ScdEditionWorker(QThread):
                     break
                 stem = os.path.splitext(os.path.basename(pkl_path))[0]
                 output_path = os.path.join(self.output_dir, f"{stem}_edited.pkl")
-                if os.path.exists(output_path):
+                if os.path.exists(output_path) and not self.reopen:
                     done += 1
                     self.file_done.emit(output_path)
                     self.progress.emit(done, total, f"Already edited: {stem}")
                     continue
+                mtime_before = os.path.getmtime(output_path) if self.reopen else None
                 self.progress.emit(done, total, f"Editing: {stem}...")
                 proc = subprocess.Popen([
                     "scd-edition",
-                    "--open", pkl_path,
+                    "--open", output_path if self.reopen else pkl_path,
                     "--output", output_path,
                     "--quit-after-save",
                 ])
                 proc.wait()
+                if self.reopen and os.path.getmtime(output_path) == mtime_before:
+                    continue  # closed without saving again: nothing new to review
                 if os.path.exists(output_path):
                     done += 1
                     self.file_done.emit(output_path)
@@ -401,6 +407,13 @@ class MUEditCleaningWizardWidget(WizardStepWidget):
         self.scd_skipped_files = {}       # pkl_path -> skip_reason
         self.scd_files_not_saved = []     # list of (pkl_path, output_path) tuples
         self._flagged_mus_handled: set = set()  # edited_path strings acted upon this session
+        self._scd_queue = []              # pkl paths still to open, one at a time
+        self._scd_last_done = None        # edited pkl produced by the running worker
+
+        # Before/after review: mtimes of edited MAT files already reviewed.
+        # None until the first scan, so files edited in an earlier session don't pop up.
+        self._seen_mtime = None
+        self._review_open = False
 
         # Loading animation timer
         self.loading_animation_timer = QTimer(self)
@@ -981,7 +994,8 @@ class MUEditCleaningWizardWidget(WizardStepWidget):
 
             status_label = QLabel()
             if is_edited:
-                status_label.setText(f"✓ {filename}")
+                edited_path = os.path.join(self.muedit_folder, filename + '_edited.mat')
+                self._make_review_row(status_label, filename, edited_path)
                 status_label.setStyleSheet(f"color: {Colors.GREEN_700}; font-size: {Fonts.SIZE_SM}; padding: {Spacing.XS}px;")
             elif is_skipped:
                 skip_reason = self.skipped_files[muedit_file]
@@ -995,6 +1009,8 @@ class MUEditCleaningWizardWidget(WizardStepWidget):
                 status_label.setStyleSheet(f"color: {Colors.TEXT_SECONDARY}; font-size: {Fonts.SIZE_SM}; padding: {Spacing.XS}px;")
 
             self.file_status_layout.addWidget(status_label)
+
+        self._review_changed_mat_edits()
 
         # Check if completed (all files either edited or skipped)
         if total > 0 and completed >= total:
@@ -1413,7 +1429,9 @@ class MUEditCleaningWizardWidget(WizardStepWidget):
             stem = os.path.splitext(os.path.basename(pkl_path))[0]
             status_label = QLabel()
             if stem + "_edited" in edited_stems:
-                status_label.setText(f"✓ {stem}.pkl")
+                edited_path = os.path.join(
+                    global_state.get_decomposition_scd_edition_path(), f"{stem}_edited.pkl")
+                self._make_review_row(status_label, f"{stem}.pkl", edited_path)
                 status_label.setStyleSheet(
                     f"color: {Colors.GREEN_700}; font-size: {Fonts.SIZE_SM}; padding: {Spacing.XS}px;"
                 )
@@ -1446,30 +1464,40 @@ class MUEditCleaningWizardWidget(WizardStepWidget):
             self.error("No PKL files found to edit.")
             return
 
-        scd_output_dir = global_state.get_decomposition_scd_edition_path()
-        os.makedirs(scd_output_dir, exist_ok=True)
-
+        os.makedirs(global_state.get_decomposition_scd_edition_path(), exist_ok=True)
+        edited_stems = {os.path.basename(p)[:-len("_edited.pkl")] for p in self.edited_pkl_files}
+        self._scd_queue = [
+            p for p in self.pkl_files
+            if p not in self.scd_skipped_files
+            and os.path.splitext(os.path.basename(p))[0] not in edited_stems
+        ]
+        if not self._scd_queue:
+            self.info("All files are edited. Click 'review' next to a file to look at it again.")
+            return
         self.scd_files_not_saved = []
-        self.scd_worker = ScdEditionWorker(self.pkl_files, scd_output_dir)
+        self._run_scd(self._scd_queue.pop(0))
+
+    def _run_scd(self, pkl_path, reopen=False):
+        """Open one file in scd-edition; the review follows in _on_scd_finished."""
+        self.scd_worker = ScdEditionWorker(
+            [pkl_path], global_state.get_decomposition_scd_edition_path(), reopen=reopen)
         self.scd_worker.progress.connect(self._on_scd_progress)
         self.scd_worker.file_done.connect(self._on_scd_file_done)
         self.scd_worker.file_not_saved.connect(self._on_scd_file_not_saved)
         self.scd_worker.finished.connect(self._on_scd_finished)
         self.scd_worker.error.connect(self._on_scd_error)
         self.scd_worker.start()
-        self.loading_label.setText(f"Opening scd-edition for {len(self.pkl_files)} file(s)...")
+        self.loading_label.setText(f"Editing {os.path.basename(pkl_path)} in scd-edition...")
         self.loading_label.setVisible(True)
         self.btn_launch_scd.setEnabled(False)
 
     def _on_scd_progress(self, current, total, message):
-        self.progress_bar.setMaximum(total if total > 0 else 1)
-        self.progress_bar.setValue(current)
         self.loading_label.setText(message)
 
     def _on_scd_file_done(self, edited_path):
         if edited_path not in self.edited_pkl_files:
             self.edited_pkl_files.append(edited_path)
-        self._check_flagged_mus_in_file(edited_path)
+        self._scd_last_done = edited_path
         self._update_pkl_progress_ui()
 
     def _on_scd_file_not_saved(self, pkl_path, output_path):
@@ -1477,9 +1505,14 @@ class MUEditCleaningWizardWidget(WizardStepWidget):
 
     def _on_scd_finished(self):
         self.scd_worker = None
-        self.loading_label.setVisible(False)
-        self._scan_pkl_files()
-        self._update_button_states()
+        done, self._scd_last_done = self._scd_last_done, None
+        if done:
+            # Review here, not in file_done: the worker has finished, so nothing
+            # else starts while the dialogs are open.
+            self._flagged_mus_handled.discard(done)
+            self._check_flagged_mus_in_file(done)
+            if self._open_review(done, after_save=True):
+                return  # scd-edition reopened the same file
 
         not_saved = list(self.scd_files_not_saved)
         self.scd_files_not_saved = []
@@ -1487,7 +1520,74 @@ class MUEditCleaningWizardWidget(WizardStepWidget):
             if pkl_path not in self.scd_skipped_files and not os.path.exists(output_path):
                 self._show_scd_missing_file_dialog(pkl_path, output_path)
 
+        if self._scd_queue:
+            self._run_scd(self._scd_queue.pop(0))
+            return
+
+        self.loading_label.setVisible(False)
+        self._scan_pkl_files()
+        self._update_button_states()
         self.success("scd-edition session complete.")
+
+    # ------------------------------------------------------------------
+    # Before/after review
+    # ------------------------------------------------------------------
+
+    def _make_review_row(self, label, name, edited_path):
+        label.setText(f'✓ {name} &nbsp;<a href="{edited_path}">review</a>')
+        label.setToolTip("Compare before / after and decide whether to keep working on it")
+        label.linkActivated.connect(lambda path: self._open_review(path, after_save=False))
+
+    def _before_path(self, edited_path):
+        """Source file the edited file was made from."""
+        if edited_path.endswith("_edited.mat"):
+            return edited_path[:-len("_edited.mat")]
+        stem = os.path.basename(edited_path)[:-len("_edited.pkl")]
+        return next((p for p in self.pkl_files
+                     if os.path.splitext(os.path.basename(p))[0] == stem), None)
+
+    def _open_review(self, edited_path, after_save):
+        """Show the before/after dialog. Returns True if editing was resumed."""
+        before = self._before_path(edited_path)
+        if self._review_open or not before or not os.path.exists(before):
+            return False
+        self._review_open = True
+        try:
+            dlg = CurationReviewDialog(before, edited_path, after_save=after_save, parent=self)
+            dlg.exec_()
+        finally:
+            self._review_open = False
+        if dlg.choice != "continue":
+            return False
+
+        name = os.path.basename(edited_path)
+        if edited_path.endswith(".pkl"):
+            if self.scd_worker is not None:
+                self.warn("scd-edition is still open. Finish that file first.")
+                return False
+            self._run_scd(before, reopen=True)
+            return True
+        QMessageBox.information(
+            self, "Continue in MUEdit",
+            f"Open this file in MUEdit and save it again:\n\n{name}\n\n"
+            "The comparison opens again as soon as the new version is saved.")
+        return True
+
+    def _review_changed_mat_edits(self):
+        """Pop up the review whenever an _edited.mat appears or is saved again."""
+        if self._review_open:
+            return
+        now = time.time()
+        mtimes = {p: os.path.getmtime(p) for p in self.edited_files if os.path.exists(p)}
+        if self._seen_mtime is None:
+            self._seen_mtime = mtimes
+            return
+        for path, mtime in mtimes.items():
+            # ponytail: 2 s settle time instead of checking that MUEdit closed the file
+            if self._seen_mtime.get(path) != mtime and now - mtime > 2:
+                self._seen_mtime[path] = mtime
+                self._open_review(path, after_save=True)
+                return  # one at a time; the next poll picks up the rest
 
     def _show_scd_missing_file_dialog(self, pkl_path, output_path):
         """Show a dialog when scd-edition closed without saving the expected output file."""
@@ -1548,6 +1648,8 @@ class MUEditCleaningWizardWidget(WizardStepWidget):
                     logger.error("Failed to restart scd-edition: %s", e)
                 if os.path.exists(output_path):
                     self._on_scd_file_done(output_path)
+                    self._scd_last_done = None
+                    self._check_flagged_mus_in_file(output_path)
                     break
                 # File still missing → loop back and show dialog again
             elif action == "skip":
@@ -1556,6 +1658,8 @@ class MUEditCleaningWizardWidget(WizardStepWidget):
             elif action == "check":
                 if os.path.exists(output_path):
                     self._on_scd_file_done(output_path)
+                    self._scd_last_done = None
+                    self._check_flagged_mus_in_file(output_path)
                     break
                 # Still missing → loop back
 
