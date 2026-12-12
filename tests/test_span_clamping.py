@@ -51,3 +51,12 @@ def test_crop_span_select_clamps():
     )
     CropRoiDialog.on_span_select(stub, -1200.7, 5000.2)
     assert (stub.lower_threshold, stub.upper_threshold) == (0, 999)
+
+
+def test_crop_entry_records_samples_and_seconds():
+    from hdsemg_pipe.widgets.wizard.DefineRoiWizardWidget import crop_entry
+
+    e = crop_entry("in/a.mat", 2048, 26624, 30000, 2048)
+    assert (e["start_sample"], e["end_sample"], e["original_n_samples"]) == (2048, 26624, 30000)
+    assert (e["start_s"], e["end_s"], e["sampling_frequency"]) == (1.0, 13.0, 2048.0)
+    assert crop_entry("a", 0, 10, 10, None)["start_s"] is None

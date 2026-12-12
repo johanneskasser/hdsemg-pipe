@@ -60,6 +60,9 @@ class ReconstructionData:
     covisi_has_filtered: bool = False
     mu_quality_manifest: dict | None = None
 
+    # Old-layout MUEdit files moved into 05.3_decomposition_muedit
+    relocated_muedit_files: list = field(default_factory=list)
+
     # Process log (used by _apply_process_log_overrides)
     process_log: dict = field(default_factory=dict)
 
@@ -119,7 +122,7 @@ def start_reconstruction_workflow(parent) -> None:
             next_step = _apply_reconstruction_plan(data)
 
             # Show success dialog (fast — user dismissal is the only delay here)
-            _show_restore_success(data.folderpath).exec_()
+            _show_restore_success(data.folderpath, data.relocated_muedit_files).exec_()
 
             if main_window and hasattr(main_window, "navigateToStep"):
                 logger.info(f"Navigating to step {next_step} after reconstruction")
@@ -164,6 +167,7 @@ def _collect_reconstruction_data(folderpath: str) -> ReconstructionData:
     _check_folder_existence(folderpath)
     _migrate_old_folder_names(folderpath)
     _check_pipe_folder_structure(folderpath)
+    data.relocated_muedit_files = _relocate_misplaced_muedit_files(folderpath)
 
     # --- Step 1: original files (mandatory) ---
     orig_path = os.path.join(folderpath, str(FolderNames.ORIGINAL_FILES.value))
@@ -579,11 +583,17 @@ def _get_next_incomplete_step() -> int:
     return 13
 
 
-def _show_restore_success(folderpath: str):
+def _show_restore_success(folderpath: str, relocated: list = ()):
     msg_box = QMessageBox()
     msg_box.setIcon(QMessageBox.Information)
     msg_box.setWindowTitle("State restored")
     msg_box.setText(f"The state of folder {folderpath} has been restored.")
+    if relocated:
+        msg_box.setInformativeText(
+            f"This workfolder used an older layout. {len(relocated)} MUEdit file(s) were moved "
+            f"into {FolderNames.DECOMPOSITION_MUEDIT.value}."
+        )
+        msg_box.setDetailedText("\n".join(relocated))
     return msg_box
 
 
@@ -604,6 +614,48 @@ def _migrate_old_folder_names(folderpath: str) -> None:
             logger.info(f"Migrated folder: {old_name!r} → {new_name!r}")
         except Exception as exc:
             logger.warning(f"Failed to migrate folder {old_path} → {new_path}: {exc}")
+
+
+_MUEDIT_SUFFIXES = ("_muedit.mat", "_edited.mat")
+
+
+def _relocate_misplaced_muedit_files(folderpath: str) -> list:
+    """Move MUEdit MAT files that older versions left outside 05.3_decomposition_muedit.
+
+    Existing files in the target are never overwritten; such conflicts stay in place
+    and are logged. Returns the list of moved file names.
+    """
+    target = os.path.join(folderpath, FolderNames.DECOMPOSITION_MUEDIT.value)
+    sources = [
+        FolderNames.DECOMPOSITION_AUTO.value,
+        FolderNames.DECOMPOSITION_COVISI_FILTERED.value,
+        FolderNames.DECOMPOSITION_REMOVED_DUPLICATES.value,
+        "decomposition_multigrid",  # left over when both old and new folder existed
+    ]
+    moved = []
+    for src in sources:
+        src_dir = os.path.join(folderpath, src)
+        if not os.path.isdir(src_dir):
+            continue
+        for name in sorted(os.listdir(src_dir)):
+            if not name.endswith(_MUEDIT_SUFFIXES):
+                continue
+            dst = os.path.join(target, name)
+            if os.path.exists(dst):
+                logger.warning(f"Old-layout MUEdit file not moved, {dst} already exists: {src}/{name}")
+                continue
+            try:
+                os.makedirs(target, exist_ok=True)
+                os.rename(os.path.join(src_dir, name), dst)
+                moved.append(name)
+            except OSError as exc:
+                logger.warning(f"Failed to move old-layout MUEdit file {src}/{name}: {exc}")
+    if moved:
+        logger.warning(
+            f"Workfolder was in the old layout: moved {len(moved)} MUEdit file(s) into "
+            f"{FolderNames.DECOMPOSITION_MUEDIT.value}: {', '.join(moved)}"
+        )
+    return moved
 
 
 def _check_folder_existence(folderpath: str) -> None:
